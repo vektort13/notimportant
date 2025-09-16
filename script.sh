@@ -1,309 +1,477 @@
-#!/usr/bin/env bash
-# OpenVPN over TLS (stunnel) on 443 - auto installer/manager
-# Purpose: make OpenVPN traffic look like ordinary HTTPS (legal privacy hardening)
-# Tested: Debian/Ubuntu, RHEL/CentOS/Rocky/Alma
-# License: MIT
+#!/bin/bash
+#
+# Nyr openvpn-install + tls-crypt-v2 (variant A) integration
+# MIT License
 
-set -o pipefail
-umask 077
-
-# --- basic checks ---
+# Detect Debian users running the script with "sh" instead of bash
 if readlink /proc/$$/exe | grep -q "dash"; then
-  echo "Запустите этот скрипт через bash, а не sh"; exit 1
+	echo "This script needs to be run with bash, not sh"
+	exit
 fi
+
 if [[ "$EUID" -ne 0 ]]; then
-  echo "Нужно запускать от root"; exit 1
+	echo "Sorry, you need to run this as root"
+	exit
 fi
+
 if [[ ! -e /dev/net/tun ]]; then
-  echo "Отсутствует /dev/net/tun. Включите TUN перед запуском."; exit 1
+	echo "The TUN device is not available
+You need to enable TUN before running this script"
+	exit
 fi
-
-# --- CLI args ---
-AUTO=0; FQDN=""; LE_EMAIL=""; FIRST_CLIENT="client"; NO_DNS_CHECK=0
-ADD_CLIENT=""; REVOKE_CLIENT=""; RENEW=0; REMOVE_ALL=0
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --auto) AUTO=1; shift;;
-    --fqdn) FQDN="$2"; shift 2;;
-    --email) LE_EMAIL="$2"; shift 2;;
-    --client) FIRST_CLIENT="$2"; shift 2;;
-    --no-dns-check) NO_DNS_CHECK=1; shift;;
-    --add-client) ADD_CLIENT="$2"; shift 2;;
-    --revoke-client) REVOKE_CLIENT="$2"; shift 2;;
-    --renew-cert) RENEW=1; shift;;
-    --remove) REMOVE_ALL=1; shift;;
-    -h|--help)
-      cat <<USAGE
-Usage:
-  $0 --auto --fqdn FQDN --email EMAIL [--client NAME] [--no-dns-check]
-  $0 --add-client NAME
-  $0 --revoke-client NAME
-  $0 --renew-cert
-  $0 --remove
-  (Без флагов) - интерактивное меню
-USAGE
-      exit 0;;
-    *) echo "Неизвестный аргумент: $1"; exit 1;;
-  esac
-done
-
-# --- OS detection ---
-OS=""; GROUPNAME=""; RCLOCAL=""; PKG_MGR=""; UPDATE_CMD=""; STUNNEL_PKG=""; STUNNEL_SVC=""
-CERTBOT_PKG="certbot"; EASYRSA_PKG="easy-rsa"
 
 if [[ -e /etc/debian_version ]]; then
-  OS="debian"; GROUPNAME="nogroup"; RCLOCAL="/etc/rc.local"
-  PKG_MGR="apt-get -y install"; UPDATE_CMD="apt-get update -y"
-  STUNNEL_PKG="stunnel4"; STUNNEL_SVC="stunnel4"
-elif [[ -e /etc/redhat-release || -e /etc/centos-release || -e /etc/almalinux-release || -e /etc/rocky-release ]]; then
-  OS="rhel"; GROUPNAME="nobody"; RCLOCAL="/etc/rc.d/rc.local"
-  PKG_MGR="yum -y install"; UPDATE_CMD="yum -y update"
-  STUNNEL_PKG="stunnel"; STUNNEL_SVC="stunnel"
+	OS=debian
+	GROUPNAME=nogroup
+	RCLOCAL='/etc/rc.local'
+elif [[ -e /etc/centos-release || -e /etc/redhat-release || -e /etc/almalinux-release || -e /etc/rocky-release ]]; then
+	OS=centos
+	GROUPNAME=nobody
+	RCLOCAL='/etc/rc.d/rc.local'
 else
-  echo "Поддерживаются только Debian/Ubuntu и RHEL/CentOS/Rocky/Alma"; exit 1
+	echo "Looks like you aren't running this installer on Debian/Ubuntu or RHEL/CentOS"
+	exit
 fi
 
-# --- globals ---
-OVPN_DIR_BASE="/etc/openvpn"
-OVPN_SERVER_DIR="$OVPN_DIR_BASE/server"   # Debian 10+
-OVPN_CONF=""
-VPN_NET="10.8.0.0/24"
-VPN_SUBNET="10.8.0.0 255.255.255.0"
-OVPN_LOCAL="127.0.0.1"
-OVPN_PORT="1194"
-OVPN_PROTO="tcp"
-STUNNEL_PORT="443"
-CLIENTS_DIR="/root"
-BUNDLE_SUFFIX="-bundle.zip"
+# [tc2] helper: which OpenVPN systemd unit to use
+unit_exists() { systemctl list-unit-files | grep -q "^$1"; }
 
-pa() { echo -e "\n>>> $*\n"; }
-abort() { echo "Ошибка: $*" >&2; exit 1; }
-detect_iface() { ip -4 route get 8.8.8.8 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1);exit}}'; }
-detect_openvpn_layout() { [[ -d "$OVPN_SERVER_DIR" ]] && OVPN_CONF="$OVPN_SERVER_DIR/server.conf" || OVPN_CONF="$OVPN_DIR_BASE/server.conf"; }
-
-print_quickstart_text() {
-cat <<'EOS'
-Как это использовать (коротко)
-
-Подготовьте DNS: vpn.example.com должен указывать на ваш сервер (A‑запись).
-
-Скачайте и запустите скрипт от root:
-
-curl -O https://example.com/openvpn_tls443.sh   # или просто вставьте файл вручную
-chmod +x openvpn_tls443.sh
-sudo ./openvpn_tls443.sh
-
-В установке укажите FQDN и e‑mail для Let’s Encrypt.
-
-После установки выберите «Добавить клиента» — получите ZIP‑bundle в /root/IMYA-bundle.zip.
-
-На клиенте запустите stunnel по конфигу из бандла, затем подключайтесь OpenVPN‑клиентом по IMYA.ovpn.
-EOS
+SERVICE_UNIT=""
+detect_service_unit() {
+	if unit_exists "openvpn-server@.service"; then
+		SERVICE_UNIT="openvpn-server@server.service"
+	else
+		SERVICE_UNIT="openvpn@server.service"
+	fi
 }
 
-print_quickstart() {
-  pa "Короткая инструкция (Quickstart)"
-  print_quickstart_text
-  print_quickstart_text > /root/QUICKSTART.txt
-  echo "Также сохранено в /root/QUICKSTART.txt"
+# [tc2] helper: detect TLS mode from server.conf
+detect_tls_mode() {
+	if [[ -f /etc/openvpn/server/server.conf ]] && grep -q "^tls-crypt-v2 " /etc/openvpn/server/server.conf; then echo "v2"; return; fi
+	if [[ -f /etc/openvpn/server.conf ]] && grep -q "^tls-crypt-v2 " /etc/openvpn/server.conf; then echo "v2"; return; fi
+	if [[ -f /etc/openvpn/server/server.conf ]] && grep -q "^tls-crypt " /etc/openvpn/server/server.conf; then echo "v1"; return; fi
+	if [[ -f /etc/openvpn/server.conf ]] && grep -q "^tls-crypt " /etc/openvpn/server.conf; then echo "v1"; return; fi
+	if [[ -f /etc/openvpn/server/server.conf ]] && grep -q "^tls-auth " /etc/openvpn/server/server.conf; then echo "ta"; return; fi
+	if [[ -f /etc/openvpn/server.conf ]] && grep -q "^tls-auth " /etc/openvpn/server.conf; then echo "ta"; return; fi
+	echo "none"
 }
 
-# --- simple DNS & IP checks (best-effort) ---
-public_ip() {
-  (curl -4 -s https://api.ipify.org || curl -4 -s https://ifconfig.co) 2>/dev/null
-}
-fqdn_resolves_to_me() {
-  local tip; tip="$(public_ip)"; [[ -z "$tip" ]] && return 0
-  local ips
-  ips=$(getent ahosts "$FQDN" 2>/dev/null | awk '{print $1}' | sort -u)
-  echo "$ips" | grep -q "$tip"
+# [tc2] newclient updated: builds per-client tls-crypt-v2 key or embeds tls-crypt
+newclient () {
+	CLIENT="$1"
+	TLS_MODE="$(detect_tls_mode)"
+
+	# Generates the custom client ovpn
+	cp /etc/openvpn/client-common.txt ~/$CLIENT.ovpn
+
+	# Inline CA/cert/key
+	{
+		echo "<ca>"
+		cat /etc/openvpn/easy-rsa/pki/ca.crt
+		echo "</ca>"
+		echo "<cert>"
+		sed -ne '/BEGIN CERTIFICATE/,$ p' /etc/openvpn/easy-rsa/pki/issued/$CLIENT.crt
+		echo "</cert>"
+		echo "<key>"
+		cat /etc/openvpn/easy-rsa/pki/private/$CLIENT.key
+		echo "</key>"
+	} >> ~/$CLIENT.ovpn
+
+	# Inline TLS protection depending on mode
+	if [[ "$TLS_MODE" = "v2" ]]; then
+		mkdir -p /etc/openvpn/tc2-clients
+		if [[ ! -f /etc/openvpn/tc2-server.key ]]; then
+			echo "WARN: tls-crypt-v2 server key not found, fallback to v1"
+			TLS_MODE="v1"
+		fi
+	fi
+
+	if [[ "$TLS_MODE" = "v2" ]]; then
+		# per-client tls-crypt-v2 key
+		if [[ ! -f /etc/openvpn/tc2-clients/${CLIENT}.key ]]; then
+			openvpn --tls-crypt-v2 /etc/openvpn/tc2-server.key --genkey tls-crypt-v2-client /etc/openvpn/tc2-clients/${CLIENT}.key
+		fi
+		echo "<tls-crypt-v2>" >> ~/$CLIENT.ovpn
+		cat /etc/openvpn/tc2-clients/${CLIENT}.key >> ~/$CLIENT.ovpn
+		echo "</tls-crypt-v2>" >> ~/$CLIENT.ovpn
+
+	elif [[ "$TLS_MODE" = "v1" ]]; then
+		echo "<tls-crypt>" >> ~/$CLIENT.ovpn
+		cat /etc/openvpn/tc.key >> ~/$CLIENT.ovpn
+		echo "</tls-crypt>" >> ~/$CLIENT.ovpn
+
+	else
+		# legacy fallback (tls-auth)
+		echo "key-direction 1" >> ~/$CLIENT.ovpn
+		echo "<tls-auth>" >> ~/$CLIENT.ovpn
+		sed -ne '/BEGIN OpenVPN Static key/,$ p' /etc/openvpn/ta.key >> ~/$CLIENT.ovpn
+		echo "</tls-auth>" >> ~/$CLIENT.ovpn
+	fi
 }
 
-# --- firewall for LE 80/tcp ---
-open_firewall_temp_80() {
-  if command -v firewall-cmd >/dev/null 2>&1 && pgrep firewalld >/dev/null 2>&1; then
-    firewall-cmd --zone=public --add-port=80/tcp || true
-  else
-    iptables -C INPUT -p tcp --dport 80 -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport 80 -j ACCEPT || true
-  fi
-}
-close_firewall_temp_80() {
-  if command -v firewall-cmd >/dev/null 2>&1 && pgrep firewalld >/dev/null 2>&1; then
-    firewall-cmd --zone=public --remove-port=80/tcp || true
-  fi
-}
+if [[ -e /etc/openvpn/server.conf || -e /etc/openvpn/server/server.conf ]]; then
+	while :
+	do
+	clear
+		echo "Looks like OpenVPN is already installed."
+		echo
+		echo "What do you want to do?"
+		echo "   1) Add a new user"
+		echo "   2) Revoke an existing user"
+		echo "   3) Remove OpenVPN"
+		echo "   4) Exit"
+		read -p "Select an option [1-4]: " option
+		case $option in
+			1)
+			echo
+			echo "Tell me a name for the client certificate."
+			echo "Please, use one word only, no special characters."
+			read -p "Client name: " -e CLIENT
+			cd /etc/openvpn/easy-rsa/
+			EASYRSA_CERT_EXPIRE=3650 ./easyrsa build-client-full $CLIENT nopass
+			# Generates the custom client.ovpn (with tls-crypt-v2 or tls-crypt inline)
+			newclient "$CLIENT"
+			echo
+			echo "Client $CLIENT added, configuration is available at:" ~/"$CLIENT.ovpn"
+			exit
+			;;
+			2)
+			NUMBEROFCLIENTS=$(tail -n +2 /etc/openvpn/easy-rsa/pki/index.txt | grep -c "^V")
+			if [[ "$NUMBEROFCLIENTS" = '0' ]]; then
+				echo
+				echo "You have no existing clients!"
+				exit
+			fi
+			echo
+			echo "Select the existing client certificate you want to revoke:"
+			tail -n +2 /etc/openvpn/easy-rsa/pki/index.txt | grep "^V" | cut -d '=' -f 2 | nl -s ') '
+			if [[ "$NUMBEROFCLIENTS" = '1' ]]; then
+				read -p "Select one client [1]: " CLIENTNUMBER
+			else
+				read -p "Select one client [1-$NUMBEROFCLIENTS]: " CLIENTNUMBER
+			fi
+			CLIENT=$(tail -n +2 /etc/openvpn/easy-rsa/pki/index.txt | grep "^V" | cut -d '=' -f 2 | sed -n "$CLIENTNUMBER"p)
+			echo
+			read -p "Do you really want to revoke access for client $CLIENT? [y/N]: " -e REVOKE
+			if [[ "$REVOKE" = 'y' || "$REVOKE" = 'Y' ]]; then
+				cd /etc/openvpn/easy-rsa/
+				./easyrsa --batch revoke $CLIENT
+				EASYRSA_CRL_DAYS=3650 ./easyrsa gen-crl
+				rm -f pki/reqs/$CLIENT.req
+				rm -f pki/private/$CLIENT.key
+				rm -f pki/issued/$CLIENT.crt
+				rm -f /etc/openvpn/crl.pem
+				cp /etc/openvpn/easy-rsa/pki/crl.pem /etc/openvpn/crl.pem
+				# CRL is read with each client connection, when OpenVPN is dropped to nobody
+				chown nobody:$GROUPNAME /etc/openvpn/crl.pem
+				echo
+				echo "Certificate for client $CLIENT revoked!"
+			else
+				echo
+				echo "Certificate revocation for client $CLIENT aborted!"
+			fi
+			exit
+			;;
+			3)
+			echo
+			read -p "Do you really want to remove OpenVPN? [y/N]: " -e REMOVE
+			if [[ "$REMOVE" = 'y' || "$REMOVE" = 'Y' ]]; then
+				CONF_FILE="/etc/openvpn/server.conf"
+				[[ -f /etc/openvpn/server/server.conf ]] && CONF_FILE="/etc/openvpn/server/server.conf"
+				PORT=$(grep '^port ' "$CONF_FILE" | awk '{print $2}')
+				PROTOCOL=$(grep '^proto ' "$CONF_FILE" | awk '{print $2}')
+				if pgrep firewalld; then
+					IP=$(firewall-cmd --direct --get-rules ipv4 nat POSTROUTING | grep '\-s 10.8.0.0/24 '"'"'!'"'"' -d 10.8.0.0/24 -j SNAT --to ' | awk '{print $10}')
+					firewall-cmd --zone=public --remove-port=$PORT/$PROTOCOL
+					firewall-cmd --zone=trusted --remove-source=10.8.0.0/24
+					firewall-cmd --permanent --zone=public --remove-port=$PORT/$PROTOCOL
+					firewall-cmd --permanent --zone=trusted --remove-source=10.8.0.0/24
+					firewall-cmd --direct --remove-rule ipv4 nat POSTROUTING 0 -s 10.8.0.0/24 ! -d 10.8.0.0/24 -j SNAT --to $IP
+					firewall-cmd --permanent --direct --remove-rule ipv4 nat POSTROUTING 0 -s 10.8.0.0/24 ! -d 10.8.0.0/24 -j SNAT --to $IP
+				else
+					IP=$(grep 'iptables -t nat -A POSTROUTING -s 10.8.0.0/24 ! -d 10.8.0.0/24 -j SNAT --to ' $RCLOCAL | awk '{print $14}')
+					iptables -t nat -D POSTROUTING -s 10.8.0.0/24 ! -d 10.8.0.0/24 -j SNAT --to $IP
+					sed -i '/iptables -t nat -A POSTROUTING -s 10.8.0.0\/24 ! -d 10.8.0.0\/24 -j SNAT --to /d' $RCLOCAL
+					if iptables -L -n | grep -qE '^ACCEPT'; then
+						iptables -D INPUT -p $PROTOCOL --dport $PORT -j ACCEPT
+						iptables -D FORWARD -s 10.8.0.0/24 -j ACCEPT
+						iptables -D FORWARD -m state --state RELATED,ESTABLISHED -j ACCEPT
+						sed -i "/iptables -I INPUT -p $PROTOCOL --dport $PORT -j ACCEPT/d" $RCLOCAL
+						sed -i "/iptables -I FORWARD -s 10.8.0.0\/24 -j ACCEPT/d" $RCLOCAL
+						sed -i "/iptables -I FORWARD -m state --state RELATED,ESTABLISHED -j ACCEPT/d" $RCLOCAL
+					fi
+				fi
+				if sestatus 2>/dev/null | grep "Current mode" | grep -q "enforcing" && [[ "$PORT" != '1194' ]]; then
+					semanage port -d -t openvpn_port_t -p $PROTOCOL $PORT
+				fi
+				if [[ "$OS" = 'debian' ]]; then
+					apt-get remove --purge -y openvpn
+				else
+					yum remove openvpn -y
+				fi
+				rm -rf /etc/openvpn
+				rm -f /etc/sysctl.d/30-openvpn-forward.conf
+				echo
+				echo "OpenVPN removed!"
+			else
+				echo
+				echo "Removal aborted!"
+			fi
+			exit
+			;;
+			4) exit;;
+		esac
+	done
+else
+	clear
+	echo 'Welcome to this OpenVPN "road warrior" installer (tls-crypt-v2 enhanced)!'
+	echo
+	# OpenVPN setup and first user creation
+	echo "I need to ask you a few questions before starting the setup."
+	echo "You can leave the default options and just press enter if you are ok with them."
+	echo
+	echo "First, provide the IPv4 address of the network interface you want OpenVPN"
+	echo "listening to."
+	# Autodetect IP address and pre-fill for the user
+	IP=$(ip addr | grep 'inet' | grep -v inet6 | grep -vE '127\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}' | grep -oE '[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}' | head -1)
+	read -p "IP address: " -e -i $IP IP
+	# If $IP is a private IP address, the server must be behind NAT
+	if echo "$IP" | grep -qE '^(10\.|172\.1[6789]\.|172\.2[0-9]\.|172\.3[01]\.|192\.168)'; then
+		echo
+		echo "This server is behind NAT. What is the public IPv4 address or hostname?"
+		read -p "Public IP address / hostname: " -e PUBLICIP
+	fi
+	echo
+	echo "Which protocol do you want for OpenVPN connections?"
+	echo "   1) UDP"
+	echo "   2) TCP (recommended for 443)"
+	read -p "Protocol [1-2]: " -e -i 2 PROTOCOL
+	case $PROTOCOL in
+		1) PROTOCOL=udp ;;
+		2) PROTOCOL=tcp ;;
+	esac
+	echo
+	echo "What port do you want OpenVPN listening to?"
+	read -p "Port: " -e -i 443 PORT
+	echo
+	echo "Which DNS do you want to use with the VPN?"
+	echo "   1) Current system resolvers"
+	echo "   2) 1.1.1.1"
+	echo "   3) Google"
+	echo "   4) OpenDNS"
+	echo "   5) Verisign"
+	read -p "DNS [1-5]: " -e -i 1 DNS
+	echo
+	echo "Finally, tell me your name for the client certificate."
+	echo "Please, use one word only, no special characters."
+	read -p "Client name: " -e -i client CLIENT
+	echo
+	echo "Okay, that was all I needed. We are ready to set up your OpenVPN server now."
+	read -n1 -r -p "Press any key to continue..."
 
-# --- packages ---
-require_packages() {
-  pa "Установка пакетов..."
-  if [[ "$OS" = "debian" ]]; then
-    $UPDATE_CMD || true
-    $PKG_MGR openvpn "$EASYRSA_PKG" "$STUNNEL_PKG" iptables ca-certificates curl wget zip || abort "Установка пакетов не удалась"
-    $PKG_MGR certbot || abort "Не удалось установить certbot"
-    update-ca-certificates || true
-    [[ -f /etc/default/stunnel4 ]] && sed -i 's/^ENABLED=.*/ENABLED=1/' /etc/default/stunnel4
-  else
-    $UPDATE_CMD || true
-    yum -y install epel-release || true
-    $PKG_MGR openvpn "$EASYRSA_PKG" "$STUNNEL_PKG" iptables ca-certificates curl wget zip || abort "Установка пакетов не удалась"
-    $PKG_MGR "$CERTBOT_PKG" || abort "Не удалось установить certbot"
-    update-ca-trust || true
-    [[ ! -e "$RCLOCAL" ]] && { echo -e '#!/bin/sh -e\nexit 0' > "$RCLOCAL"; chmod +x "$RCLOCAL"; }
-  fi
-}
+	if [[ "$OS" = 'debian' ]]; then
+		apt-get update
+		apt-get install openvpn iptables openssl ca-certificates -y
+	else
+		yum install epel-release -y
+		yum install openvpn iptables openssl ca-certificates -y
+	fi
 
-# --- Let's Encrypt ---
-stop_web_stack_if_any() {
-  systemctl stop nginx 2>/dev/null || true
-  systemctl stop apache2 2>/dev/null || true
-  systemctl stop httpd 2>/dev/null || true
-}
-start_web_stack_if_any() {
-  systemctl start nginx 2>/dev/null || true
-  systemctl start apache2 2>/dev/null || true
-  systemctl start httpd 2>/dev/null || true
-}
+	# Get easy-rsa
+	EASYRSAURL='https://github.com/OpenVPN/easy-rsa/releases/download/v3.0.5/EasyRSA-nix-3.0.5.tgz'
+	wget -O ~/easyrsa.tgz "$EASYRSAURL" 2>/dev/null || curl -Lo ~/easyrsa.tgz "$EASYRSAURL"
+	tar xzf ~/easyrsa.tgz -C ~/
+	mv ~/EasyRSA-3.0.5/ /etc/openvpn/
+	mv /etc/openvpn/EasyRSA-3.0.5/ /etc/openvpn/easy-rsa/
+	chown -R root:root /etc/openvpn/easy-rsa/
+	rm -f ~/easyrsa.tgz
+	cd /etc/openvpn/easy-rsa/
 
-issue_lets_encrypt() {
-  pa "Получение сертификата Let’s Encrypt для ${FQDN}..."
-  [[ $NO_DNS_CHECK -eq 1 ]] || { fqdn_resolves_to_me || echo "Внимание: FQDN пока не указывает на этот сервер (попробую выдать сертификат всё равно)"; }
-  open_firewall_temp_80
-  systemctl stop "$STUNNEL_SVC" >/dev/null 2>&1 || true
-  stop_web_stack_if_any
-  certbot certonly --standalone -d "$FQDN" --email "$LE_EMAIL" --agree-tos --non-interactive --rsa-key-size 2048 || abort "Не удалось получить сертификат"
-  start_web_stack_if_any
-  mkdir -p /etc/letsencrypt/renewal-hooks/deploy
-  cat > /etc/letsencrypt/renewal-hooks/deploy/reload-stunnel.sh <<EOF
-#!/usr/bin/env bash
-systemctl reload ${STUNNEL_SVC} 2>/dev/null || systemctl restart ${STUNNEL_SVC} 2>/dev/null || true
-EOF
-  chmod +x /etc/letsencrypt/renewal-hooks/deploy/reload-stunnel.sh
-  close_firewall_temp_80
-}
+	# Create the PKI, set up the CA and the server and client certificates
+	./easyrsa init-pki
+	./easyrsa --batch build-ca nopass
+	EASYRSA_CERT_EXPIRE=3650 ./easyrsa build-server-full server nopass
+	EASYRSA_CERT_EXPIRE=3650 ./easyrsa build-client-full $CLIENT nopass
+	EASYRSA_CRL_DAYS=3650 ./easyrsa gen-crl
 
-# --- Easy-RSA / PKI ---
-setup_easy_rsa() {
-  pa "Инициализация PKI (Easy‑RSA) и выпуск серверных ключей..."
-  if [[ ! -d "$OVPN_DIR_BASE/easy-rsa" ]]; then
-    if command -v make-cadir >/dev/null 2>&1; then
-      make-cadir "$OVPN_DIR_BASE/easy-rsa"
-    elif [[ -d /usr/share/easy-rsa ]]; then
-      mkdir -p "$OVPN_DIR_BASE/easy-rsa"; cp -r /usr/share/easy-rsa/* "$OVPN_DIR_BASE/easy-rsa/"
-    else
-      abort "Не найден easy-rsa"
-    fi
-  fi
-  cd "$OVPN_DIR_BASE/easy-rsa" || abort "Нет каталога easy-rsa"
-  [[ -x ./easyrsa ]] || { [[ -x ./easyrsa.real ]] && ln -sf ./easyrsa.real ./easyrsa; }
-  export EASYRSA_BATCH=1
-  ./easyrsa init-pki
-  ./easyrsa build-ca nopass
-  ./easyrsa gen-req server nopass
-  ./easyrsa sign-req server server
-  ./easyrsa gen-dh
-  EASYRSA_CRL_DAYS=3650 ./easyrsa gen-crl
-  cp pki/ca.crt pki/dh.pem pki/issued/server.crt pki/private/server.key pki/crl.pem "$OVPN_DIR_BASE"/
-  chown nobody:"$GROUPNAME" "$OVPN_DIR_BASE/crl.pem" 2>/dev/null || true
-  openvpn --genkey --secret "$OVPN_DIR_BASE/ta.key"
-}
+	# Move the stuff we need
+	cp pki/ca.crt pki/private/ca.key pki/issued/server.crt pki/private/server.key pki/crl.pem /etc/openvpn
+	# CRL is read with each client connection, when OpenVPN is dropped to nobody
+	chown nobody:$GROUPNAME /etc/openvpn/crl.pem
 
-# --- OpenVPN server ---
-setup_openvpn_server() {
-  pa "Настройка OpenVPN (loopback ${OVPN_LOCAL}:${OVPN_PORT}/${OVPN_PROTO})..."
-  detect_openvpn_layout
-  mkdir -p "$(dirname "$OVPN_CONF")"
-  cat > "$OVPN_CONF" <<EOF
-local ${OVPN_LOCAL}
-port ${OVPN_PORT}
-proto ${OVPN_PROTO}
+	# [tc2] Create DH and TLS protection keys
+	# DH (ffdhe2048 predefined group)
+	echo '-----BEGIN DH PARAMETERS-----
+MIIBCAKCAQEA//////////+t+FRYortKmq/cViAnPTzx2LnFg84tNpWp4TZBFGQz
++8yTnc4kmz75fS/jY2MMddj2gbICrsRhetPfHtXV/WVhJDP1H18GbtCFY2VVPe0a
+87VXE15/V8k1mE8McODmi3fipona8+/och3xWKE2rec1MKzKT0g6eXq8CrGCsyT7
+YdEIqUuyyOP7uWrat2DX9GgdT0Kj3jlN9K5W7edjcrsZCwenyO4KbXCeAvzhzffi
+7MA0BM0oNC9hkXL+nOmFg/+OTxIy7vKBg8P+OxtMb61zO7X8vC7CIAXFjvGDfRaD
+ssbzSibBsu/6iGtCOGEoXJf//////////wIBAg==
+-----END DH PARAMETERS-----' > /etc/openvpn/dh.pem
+
+	# [tc2] Try tls-crypt-v2 first, fallback to tls-crypt
+	TLS_MODE="v2"
+	if ! openvpn --help 2>&1 | grep -q "tls-crypt-v2"; then
+		TLS_MODE="v1"
+	fi
+	if [[ "$TLS_MODE" = "v2" ]]; then
+		openvpn --genkey tls-crypt-v2-server /etc/openvpn/tc2-server.key
+	else
+		openvpn --genkey --secret /etc/openvpn/tc.key
+	fi
+
+	# Generate server.conf (absolute paths for both unit styles)
+	mkdir -p /etc/openvpn/server
+	CONF_BODY="port $PORT
+proto $PROTOCOL
 dev tun
+sndbuf 0
+rcvbuf 0
+ca /etc/openvpn/ca.crt
+cert /etc/openvpn/server.crt
+key /etc/openvpn/server.key
+dh /etc/openvpn/dh.pem
+auth SHA256
 topology subnet
-server ${VPN_SUBNET}
-keepalive 10 120
+server 10.8.0.0 255.255.255.0
+ifconfig-pool-persist ipp.txt
+; modern cipher negotiation (removes --cipher warning)
+data-ciphers AES-256-GCM:AES-128-GCM:AES-256-CBC
+data-ciphers-fallback AES-256-CBC
+"
+
+	if [[ "$TLS_MODE" = "v2" ]]; then
+		CONF_TLS="tls-crypt-v2 /etc/openvpn/tc2-server.key"
+	else
+		CONF_TLS="tls-crypt /etc/openvpn/tc.key"
+	fi
+
+	echo "$CONF_BODY$CONF_TLS" > /etc/openvpn/server.conf
+	echo "$CONF_BODY$CONF_TLS" > /etc/openvpn/server/server.conf
+
+	echo 'push "redirect-gateway def1 bypass-dhcp"' >> /etc/openvpn/server.conf
+	echo 'push "redirect-gateway def1 bypass-dhcp"' >> /etc/openvpn/server/server.conf
+
+	# DNS
+	case $DNS in
+		1)
+		if grep -q "127.0.0.53" "/etc/resolv.conf"; then
+			RESOLVCONF='/run/systemd/resolve/resolv.conf'
+		else
+			RESOLVCONF='/etc/resolv.conf'
+		fi
+		grep -v '#' $RESOLVCONF | grep 'nameserver' | grep -E -o '[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}' | while read line; do
+			echo "push \"dhcp-option DNS $line\"" >> /etc/openvpn/server.conf
+			echo "push \"dhcp-option DNS $line\"" >> /etc/openvpn/server/server.conf
+		done
+		;;
+		2)
+		echo 'push "dhcp-option DNS 1.1.1.1"' >> /etc/openvpn/server.conf
+		echo 'push "dhcp-option DNS 1.0.0.1"' >> /etc/openvpn/server.conf
+		echo 'push "dhcp-option DNS 1.1.1.1"' >> /etc/openvpn/server/server.conf
+		echo 'push "dhcp-option DNS 1.0.0.1"' >> /etc/openvpn/server/server.conf
+		;;
+		3)
+		echo 'push "dhcp-option DNS 8.8.8.8"' >> /etc/openvpn/server.conf
+		echo 'push "dhcp-option DNS 8.8.4.4"' >> /etc/openvpn/server.conf
+		echo 'push "dhcp-option DNS 8.8.8.8"' >> /etc/openvpn/server/server.conf
+		echo 'push "dhcp-option DNS 8.8.4.4"' >> /etc/openvpn/server/server.conf
+		;;
+		4)
+		echo 'push "dhcp-option DNS 208.67.222.222"' >> /etc/openvpn/server.conf
+		echo 'push "dhcp-option DNS 208.67.220.220"' >> /etc/openvpn/server.conf
+		echo 'push "dhcp-option DNS 208.67.222.222"' >> /etc/openvpn/server/server.conf
+		echo 'push "dhcp-option DNS 208.67.220.220"' >> /etc/openvpn/server/server.conf
+		;;
+		5)
+		echo 'push "dhcp-option DNS 64.6.64.6"' >> /etc/openvpn/server.conf
+		echo 'push "dhcp-option DNS 64.6.65.6"' >> /etc/openvpn/server.conf
+		echo 'push "dhcp-option DNS 64.6.64.6"' >> /etc/openvpn/server/server.conf
+		echo 'push "dhcp-option DNS 64.6.65.6"' >> /etc/openvpn/server/server.conf
+		;;
+	esac
+
+	echo "keepalive 10 120
+cipher AES-256-CBC
+user nobody
+group $GROUPNAME
 persist-key
 persist-tun
-user nobody
-group ${GROUPNAME}
 status /var/log/openvpn-status.log
 verb 3
+crl-verify /etc/openvpn/crl.pem" >> /etc/openvpn/server.conf
 
-ca ${OVPN_DIR_BASE}/ca.crt
-cert ${OVPN_DIR_BASE}/server.crt
-key ${OVPN_DIR_BASE}/server.key
-dh ${OVPN_DIR_BASE}/dh.pem
-tls-auth ${OVPN_DIR_BASE}/ta.key 0
-crl-verify ${OVPN_DIR_BASE}/crl.pem
-
+	echo "keepalive 10 120
 cipher AES-256-CBC
-auth SHA256
+user nobody
+group $GROUPNAME
+persist-key
+persist-tun
+status /var/log/openvpn-status.log
+verb 3
+crl-verify /etc/openvpn/crl.pem" >> /etc/openvpn/server/server.conf
 
-push "redirect-gateway def1 bypass-dhcp"
-push "dhcp-option DNS 1.1.1.1"
-push "dhcp-option DNS 1.0.0.1"
-EOF
+	# Enable net.ipv4.ip_forward for the system
+	echo 'net.ipv4.ip_forward=1' > /etc/sysctl.d/30-openvpn-forward.conf
+	echo 1 > /proc/sys/net/ipv4/ip_forward
 
-  echo 'net.ipv4.ip_forward=1' > /etc/sysctl.d/30-openvpn-forward.conf
-  sysctl -w net.ipv4.ip_forward=1 >/dev/null
+	# Firewall / NAT
+	if pgrep firewalld; then
+		firewall-cmd --zone=public --add-port=$PORT/$PROTOCOL
+		firewall-cmd --zone=trusted --add-source=10.8.0.0/24
+		firewall-cmd --permanent --zone=public --add-port=$PORT/$PROTOCOL
+		firewall-cmd --permanent --zone=trusted --add-source=10.8.0.0/24
+		firewall-cmd --direct --add-rule ipv4 nat POSTROUTING 0 -s 10.8.0.0/24 ! -d 10.8.0.0/24 -j SNAT --to $IP
+		firewall-cmd --permanent --direct --add-rule ipv4 nat POSTROUTING 0 -s 10.8.0.0/24 ! -d 10.8.0.0/24 -j SNAT --to $IP
+	else
+		if [[ "$OS" = 'debian' && ! -e $RCLOCAL ]]; then
+			echo '#!/bin/sh -e
+exit 0' > $RCLOCAL
+		fi
+		chmod +x $RCLOCAL
+		iptables -t nat -A POSTROUTING -s 10.8.0.0/24 ! -d 10.8.0.0/24 -j SNAT --to $IP
+		sed -i "1 a\iptables -t nat -A POSTROUTING -s 10.8.0.0/24 ! -d 10.8.0.0/24 -j SNAT --to $IP" $RCLOCAL
+		if iptables -L -n | grep -qE '^(REJECT|DROP)'; then
+			iptables -I INPUT -p $PROTOCOL --dport $PORT -j ACCEPT
+			iptables -I FORWARD -s 10.8.0.0/24 -j ACCEPT
+			iptables -I FORWARD -m state --state RELATED,ESTABLISHED -j ACCEPT
+			sed -i "1 a\iptables -I INPUT -p $PROTOCOL --dport $PORT -j ACCEPT" $RCLOCAL
+			sed -i "1 a\iptables -I FORWARD -s 10.8.0.0\/24 -j ACCEPT" $RCLOCAL
+			sed -i "1 a\iptables -I FORWARD -m state --state RELATED,ESTABLISHED -j ACCEPT" $RCLOCAL
+		fi
+	fi
 
-  systemctl daemon-reload || true
-  if systemctl list-unit-files | grep -q 'openvpn-server@'; then
-    systemctl enable --now openvpn-server@server.service || abort "Не удалось запустить openvpn-server@server"
-  else
-    systemctl enable --now openvpn@server.service || abort "Не удалось запустить openvpn@server"
-  fi
-}
+	# SELinux port label if needed
+	if sestatus 2>/dev/null | grep "Current mode" | grep -q "enforcing" && [[ "$PORT" != '1194' ]]; then
+		if ! hash semanage 2>/dev/null; then
+			yum install policycoreutils-python -y || yum install policycoreutils-python-utils -y
+		fi
+		semanage port -a -t openvpn_port_t -p $PROTOCOL $PORT
+	fi
 
-# --- stunnel server ---
-setup_stunnel_server() {
-  pa "Настройка stunnel на 443/tcp..."
-  mkdir -p /etc/stunnel
-  cat > /etc/stunnel/stunnel.conf <<EOF
-# stunnel server for OpenVPN-over-TLS on 443
-pid = /var/run/stunnel-openvpn.pid
-foreground = no
-output = /var/log/stunnel-openvpn.log
-debug = info
+	# Finally, restart OpenVPN (support both unit types)
+	detect_service_unit
+	systemctl daemon-reload || true
+	systemctl restart "$SERVICE_UNIT" || {
+		echo "Failed to start $SERVICE_UNIT, trying legacy unit..."
+		systemctl restart openvpn@server.service || exit 1
+	}
+	systemctl enable "$SERVICE_UNIT" 2>/dev/null || systemctl enable openvpn@server.service 2>/dev/null
 
-[openvpn]
-accept = ${STUNNEL_PORT}
-connect = 127.0.0.1:${OVPN_PORT}
-cert = /etc/letsencrypt/live/${FQDN}/fullchain.pem
-key  = /etc/letsencrypt/live/${FQDN}/privkey.pem
-options = NO_SSLv2
-options = NO_SSLv3
-options = NO_TLSv1
-EOF
-  [[ -f /etc/default/stunnel4 ]] && sed -i 's/^ENABLED=.*/ENABLED=1/' /etc/default/stunnel4
-  systemctl enable --now "$STUNNEL_SVC" || abort "Не удалось запустить ${STUNNEL_SVC}"
-}
+	# If the server is behind a NAT, use the correct IP address
+	if [[ "$PUBLICIP" != "" ]]; then
+		IP=$PUBLICIP
+	fi
 
-# --- firewall & NAT ---
-setup_firewall_nat() {
-  pa "Настройка firewall и NAT..."
-  IFACE=$(detect_iface)
-  if command -v firewall-cmd >/dev/null 2>&1 && pgrep firewalld >/dev/null 2>&1; then
-    firewall-cmd --zone=public --add-port=${STUNNEL_PORT}/tcp
-    firewall-cmd --permanent --zone=public --add-port=${STUNNEL_PORT}/tcp
-    firewall-cmd --zone=public --add-masquerade
-    firewall-cmd --permanent --zone=public --add-masquerade
-    firewall-cmd --direct --add-rule ipv4 nat POSTROUTING 0 -s ${VPN_NET} -o ${IFACE} -j MASQUERADE
-    firewall-cmd --permanent --direct --add-rule ipv4 nat POSTROUTING 0 -s ${VPN_NET} -o ${IFACE} -j MASQUERADE
-  else
-    iptables -t nat -C POSTROUTING -s ${VPN_NET} -o ${IFACE} -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s ${VPN_NET} -o ${IFACE} -j MASQUERADE
-    iptables -C INPUT -p tcp --dport ${STUNNEL_PORT} -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport ${STUNNEL_PORT} -j ACCEPT
-    if [[ "$OS" = "debian" && ! -e "$RCLOCAL" ]]; then echo -e '#!/bin/sh -e\nexit 0' > "$RCLOCAL"; chmod +x "$RCLOCAL"; fi
-    grep -q "MASQUERADE -s ${VPN_NET}" "$RCLOCAL" 2>/dev/null || sed -i "1 a\iptables -t nat -A POSTROUTING -s ${VPN_NET} -o ${IFACE} -j MASQUERADE" "$RCLOCAL"
-    grep -q "dport ${STUNNEL_PORT}" "$RCLOCAL" 2>/dev/null || sed -i "1 a\iptables -I INPUT -p tcp --dport ${STUNNEL_PORT} -j ACCEPT" "$RCLOCAL"
-  fi
-}
-
-# --- client template & bundle ---
-client_common_template() {
-cat > "$OVPN_DIR_BASE/client-common.txt" <<EOF
+	# client-common.txt template (modern ciphers; no key-direction)
+	cat > /etc/openvpn/client-common.txt <<EOF
 client
 dev tun
-proto ${OVPN_PROTO}
-remote 127.0.0.1 ${OVPN_PORT}
+proto $PROTOCOL
+sndbuf 0
+rcvbuf 0
+remote $IP $PORT
 resolv-retry infinite
 nobind
 persist-key
@@ -311,204 +479,17 @@ persist-tun
 remote-cert-tls server
 auth SHA256
 cipher AES-256-CBC
+data-ciphers AES-256-GCM:AES-128-GCM:AES-256-CBC
+data-ciphers-fallback AES-256-CBC
 setenv opt block-outside-dns
-key-direction 1
 verb 3
 EOF
-}
 
-newclient() {
-  local CLIENT="$1"
-  local OUT_OVPN="${CLIENTS_DIR}/${CLIENT}.ovpn"
-  local OUT_STUNNEL="${CLIENTS_DIR}/${CLIENT}-stunnel.conf"
-  local OUT_README="${CLIENTS_DIR}/README-${CLIENT}.txt"
-  local OUT_ZIP="${CLIENTS_DIR}/${CLIENT}${BUNDLE_SUFFIX}"
-
-  cp "$OVPN_DIR_BASE/client-common.txt" "$OUT_OVPN"
-  {
-    echo "<ca>";        cat "$OVPN_DIR_BASE/easy-rsa/pki/ca.crt"; echo "</ca>"
-    echo "<cert>";      sed -ne '/BEGIN CERTIFICATE/,$ p' "$OVPN_DIR_BASE/easy-rsa/pki/issued/${CLIENT}.crt"; echo "</cert>"
-    echo "<key>";       cat "$OVPN_DIR_BASE/easy-rsa/pki/private/${CLIENT}.key"; echo "</key>"
-    echo "<tls-auth>";  sed -ne '/BEGIN OpenVPN Static key/,$ p' "$OVPN_DIR_BASE/ta.key"; echo "</tls-auth>"
-  } >> "$OUT_OVPN"
-
-  cat > "$OUT_STUNNEL" <<EOF
-# stunnel client for OpenVPN-over-TLS
-client = yes
-fips = no
-accept = 127.0.0.1:1194
-connect = ${FQDN}:${STUNNEL_PORT}
-sni = ${FQDN}
-verifyChain = yes
-CAfile = /etc/ssl/certs/ca-certificates.crt
-options = NO_SSLv2
-options = NO_SSLv3
-options = NO_TLSv1
-EOF
-
-  cat > "$OUT_README" <<EOF
-Как подключиться через stunnel + OpenVPN
-
-1) Установите OpenVPN и stunnel:
-   - Debian/Ubuntu: sudo apt-get install openvpn stunnel4
-   - RHEL/CentOS/Rocky: sudo yum install openvpn stunnel
-   - macOS: brew install openvpn stunnel
-   - Windows: установите OpenVPN GUI и stunnel (https://www.stunnel.org/downloads.html)
-
-2) Скопируйте файлы:
-   - ${CLIENT}.ovpn
-   - ${CLIENT}-stunnel.conf
-
-3) Запустите stunnel:
-   - Linux/macOS: sudo stunnel ${CLIENT}-stunnel.conf
-   - Windows: импортируйте конфиг в stunnel GUI и запустите сервис.
-
-4) Запустите OpenVPN:
-   - Linux/macOS: sudo openvpn --config ${CLIENT}.ovpn
-   - Windows: импортируйте ${CLIENT}.ovpn в OpenVPN GUI и подключитесь.
-EOF
-
-  (cd "$CLIENTS_DIR" && zip -q -j "$OUT_ZIP" "$OUT_OVPN" "$OUT_STUNNEL" "$OUT_README")
-  echo "Клиент ${CLIENT} добавлен. Bundle: $OUT_ZIP"
-}
-
-add_client_flow() {
-  local CLIENT="$1"
-  cd "$OVPN_DIR_BASE/easy-rsa" || abort "Нет каталога easy-rsa"
-  EASYRSA_BATCH=1 ./easyrsa build-client-full "$CLIENT" nopass
-  client_common_template
-  newclient "$CLIENT"
-  print_quickstart
-}
-
-revoke_client_flow() {
-  local CLIENT="$1"
-  [[ -z "$CLIENT" ]] && abort "Укажите имя клиента для отзыва"
-  cd "$OVPN_DIR_BASE/easy-rsa" || abort "Нет каталога easy-rsa"
-  ./easyrsa --batch revoke "$CLIENT"
-  EASYRSA_CRL_DAYS=3650 ./easyrsa gen-crl
-  rm -f "pki/reqs/${CLIENT}.req" "pki/private/${CLIENT}.key" "pki/issued/${CLIENT}.crt"
-  cp "pki/crl.pem" "$OVPN_DIR_BASE/crl.pem"
-  chown nobody:"$GROUPNAME" "$OVPN_DIR_BASE/crl.pem" 2>/dev/null || true
-  echo "Сертификат ${CLIENT} отозван."
-}
-
-renew_cert_flow() {
-  [[ -z "$FQDN" ]] && FQDN="$(grep -oE 'live/([A-Za-z0-9\.\-]+)/fullchain\.pem' /etc/stunnel/stunnel.conf 2>/dev/null | sed 's#live/##; s#/fullchain.pem##' | head -1)"
-  [[ -z "$FQDN" ]] && abort "Не удалось определить FQDN. Укажите через --fqdn"
-  [[ -z "$LE_EMAIL" ]] && LE_EMAIL="admin@${FQDN#*.}"
-  issue_lets_encrypt
-  systemctl reload "$STUNNEL_SVC" || systemctl restart "$STUNNEL_SVC" || true
-  echo "Сертификат обновлён."
-}
-
-remove_all_flow() {
-  read -rp "Действительно удалить OpenVPN+stunnel и все настройки? [y/N]: " R
-  [[ "$R" =~ ^[yY]$ ]] || { echo "Удаление отменено."; return; }
-  systemctl stop "$STUNNEL_SVC" 2>/dev/null || true
-  systemctl disable "$STUNNEL_SVC" 2>/dev/null || true
-  systemctl stop openvpn@server 2>/dev/null || true
-  systemctl stop openvpn-server@server 2>/dev/null || true
-
-  if pgrep firewalld >/dev/null 2>&1; then
-    firewall-cmd --zone=public --remove-port=${STUNNEL_PORT}/tcp || true
-    firewall-cmd --permanent --zone=public --remove-port=${STUNNEL_PORT}/tcp || true
-  else
-    iptables -D INPUT -p tcp --dport ${STUNNEL_PORT} -j ACCEPT 2>/dev/null || true
-  fi
-
-  rm -rf /etc/stunnel /etc/letsencrypt/renewal-hooks/deploy/reload-stunnel.sh
-  rm -rf "$OVPN_DIR_BASE"
-  rm -f /etc/sysctl.d/30-openvpn-forward.conf
-  sysctl -w net.ipv4.ip_forward=0 >/dev/null || true
-
-  if [[ "$OS" = "debian" ]]; then
-    apt-get -y remove --purge openvpn "$EASYRSA_PKG" "$STUNNEL_PKG" certbot || true
-  else
-    yum -y remove openvpn "$EASYRSA_PKG" "$STUNNEL_PKG" "$CERTBOT_PKG" || true
-  fi
-  echo "Удалено."
-}
-
-self_test() {
-  pa "Проверка служб:"
-  systemctl is-active --quiet "$STUNNEL_SVC" && echo "stunnel: active" || echo "stunnel: not active"
-  systemctl is-active --quiet openvpn@server && echo "openvpn@server: active" || true
-  systemctl is-active --quiet openvpn-server@server && echo "openvpn-server@server: active" || true
-  ss -lntp 2>/dev/null | grep -E ":${STUNNEL_PORT}\s" && echo "Порт ${STUNNEL_PORT}/tcp слушается." || echo "Порт ${STUNNEL_PORT}/tcp не слушается."
-}
-
-# --- install ---
-install_all() {
-  [[ -z "$FQDN" || -z "$LE_EMAIL" ]] && abort "Для --auto нужны --fqdn и --email"
-  require_packages
-  detect_openvpn_layout
-  issue_lets_encrypt
-  setup_easy_rsa
-  setup_openvpn_server
-  setup_stunnel_server
-  setup_firewall_nat
-  client_common_template
-  add_client_flow "$FIRST_CLIENT"
-  self_test
-  echo
-  echo "Установка завершена. TLS‑домен: ${FQDN}"
-  echo "Первый клиент: ${FIRST_CLIENT}"
-  echo "Bundle: /root/${FIRST_CLIENT}${BUNDLE_SUFFIX}"
-}
-
-# --- menu ---
-ask_params_menu() {
-  echo "Укажите доменное имя (FQDN), на которое будет выдан TLS‑сертификат (A‑запись должна указывать на этот сервер)."
-  read -rp "FQDN (например, vpn.example.com): " FQDN
-  [[ -z "$FQDN" ]] && abort "FQDN обязателен"
-  read -rp "E‑mail для Let’s Encrypt: " LE_EMAIL
-  [[ -z "$LE_EMAIL" ]] && abort "E‑mail обязателен"
-}
-
-main_menu() {
-  clear
-  detect_openvpn_layout
-  if [[ $AUTO -eq 1 ]]; then install_all; exit 0; fi
-  if [[ -n "$ADD_CLIENT" ]]; then add_client_flow "$ADD_CLIENT"; exit 0; fi
-  if [[ -n "$REVOKE_CLIENT" ]]; then revoke_client_flow "$REVOKE_CLIENT"; exit 0; fi
-  if [[ $RENEW -eq 1 ]]; then renew_cert_flow; exit 0; fi
-  if [[ $REMOVE_ALL -eq 1 ]]; then remove_all_flow; exit 0; fi
-
-  echo "OpenVPN over TLS (stunnel) на 443 — установщик/менеджер"
-  if [[ -f "$OVPN_CONF" || -f "$OVPN_DIR_BASE/server.conf" || -f "$OVPN_SERVER_DIR/server.conf" ]]; then
-    echo
-    echo "1) Добавить клиента"
-    echo "2) Отозвать клиента"
-    echo "3) Обновить TLS‑сертификат (Let’s Encrypt)"
-    echo "4) Удалить OpenVPN+stunnel"
-    echo "5) Показать короткую инструкцию"
-    echo "6) Самотест (порты/сервисы)"
-    echo "7) Выход"
-    read -rp "Выбор [1-7]: " o
-    case "$o" in
-      1) read -rp "Имя клиента: " C; add_client_flow "$C";;
-      2) read -rp "Имя клиента: " C; revoke_client_flow "$C";;
-      3) renew_cert_flow;;
-      4) remove_all_flow;;
-      5) print_quickstart;;
-      6) self_test;;
-      7) exit 0;;
-      *) echo "Неверный выбор";;
-    esac
-  else
-    echo
-    echo "1) Полная установка (интерактивно)"
-    echo "2) Показать короткую инструкцию"
-    echo "3) Выход"
-    read -rp "Выбор [1-3]: " o
-    case "$o" in
-      1) ask_params_menu; install_all;;
-      2) print_quickstart;;
-      3) exit 0;;
-      *) echo "Неверный выбор";;
-    esac
-  fi
-}
-
-main_menu
+	# Generates the custom client.ovpn (with <tls-crypt-v2> or <tls-crypt>)
+	newclient "$CLIENT"
+	echo
+	echo "Finished!"
+	echo
+	echo "Your client configuration is available at:" ~/"$CLIENT.ovpn"
+	echo "If you want to add more clients, you simply need to run this script again!"
+fi
